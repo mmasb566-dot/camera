@@ -1,1 +1,384 @@
+name: camera
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: 17}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.11.1'}
+      - name: create project
+        run: |
+          mkdir -p app/src/main/java/cam/zoom
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.9.1" apply false
+              id("org.jetbrains.kotlin.android") version "2.1.21" apply false
+          }
+          EOF
+          printf 'android.useAndroidX=true\norg.gradle.jvmargs=-Xmx3g\n' > gradle.properties
+          cat > app/build.gradle.kts <<'EOF'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "cam.zoom"
+              compileSdk = 36
+              defaultConfig { applicationId = "cam.zoom"; minSdk = 29; targetSdk = 35; versionCode = 1; versionName = "1.0" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.activity:activity-ktx:1.9.3")
+              for (m in listOf("core", "camera2", "lifecycle", "view", "video"))
+                  implementation("androidx.camera:camera-$m:1.5.0")
+              implementation("androidx.camera.media3:media3-effect:1.0.0-alpha04")
+              implementation("androidx.media3:media3-effect:1.8.0")
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.CAMERA"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <application android:largeHeap="true" android:label="Зум Камера" android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+                  <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/cam/zoom/MainActivity.kt <<'EOF'
+          package cam.zoom
 
+          import android.Manifest
+          import android.animation.ValueAnimator
+          import android.content.ContentValues
+          import android.content.pm.PackageManager
+          import android.graphics.*
+          import android.graphics.drawable.GradientDrawable
+          import android.hardware.Sensor
+          import android.hardware.SensorEvent
+          import android.hardware.SensorEventListener
+          import android.hardware.SensorManager
+          import android.os.*
+          import android.provider.MediaStore
+          import android.util.Rational
+          import android.view.*
+          import android.widget.*
+          import androidx.activity.ComponentActivity
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.camera.core.*
+          import androidx.camera.core.Camera
+          import androidx.camera.lifecycle.ProcessCameraProvider
+          import androidx.camera.media3.effect.Media3Effect
+          import androidx.camera.video.*
+          import androidx.camera.view.PreviewView
+          import androidx.core.content.ContextCompat
+          import androidx.media3.common.util.Size
+          import androidx.media3.effect.MatrixTransformation
+          import kotlin.math.*
+
+          class MainActivity : ComponentActivity(), SensorEventListener {
+              private lateinit var view: PreviewView
+              private lateinit var fx: Media3Effect
+              private lateinit var core: View
+              private lateinit var lockButton: TextView
+              private lateinit var videoTab: TextView
+              private lateinit var photoTab: TextView
+              private lateinit var timer: Chronometer
+              private val pills = mutableListOf<TextView>()
+              private val stops = listOf(0.5f, 1f, 3f, 6f, 10f)
+              private val yellow = 0xFFFFD60A.toInt()
+              private var provider: ProcessCameraProvider? = null
+              private var camera: Camera? = null
+              private var wide: CameraInfo? = null
+              private var onWide = false
+              private var zoom = 1f
+              private var real = 1f
+              private var videoMode = false
+              private var rec: Recording? = null
+              private var anim: ValueAnimator? = null
+              @Volatile private var digital = 1f
+              @Volatile private var roll = 0f
+              @Volatile private var lock = false
+              private val shot = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY).build()
+              private val video = VideoCapture.withOutput(Recorder.Builder().build())
+              private val ask = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+                  if (it[Manifest.permission.CAMERA] == true) start() else finish()
+              }
+
+              private val level = object : MatrixTransformation {
+                  private var aspect = 4f / 3f
+                  override fun configure(w: Int, h: Int): Size {
+                      aspect = w.toFloat() / h
+                      return Size(w, h)
+                  }
+                  override fun getMatrix(t: Long): Matrix {
+                      val s = scale(max(aspect, 1f / aspect))
+                      return Matrix().apply {
+                          postScale(aspect, 1f)
+                          if (lock) postRotate(roll)
+                          postScale(s / aspect, s)
+                      }
+                  }
+              }
+
+              private fun scale(a: Float) = digital * if (lock) hypot(1f, a) else 1f
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun toast(t: String) { Toast.makeText(this, t, Toast.LENGTH_SHORT).show() }
+              private fun shape(fill: Int, r: Int) = GradientDrawable().apply { setColor(fill); cornerRadius = dp(r).toFloat() }
+              private fun word(t: String, tap: () -> Unit) = TextView(this).apply {
+                  text = t; textSize = 14f; gravity = Gravity.CENTER; setTextColor(Color.WHITE)
+                  setPadding(dp(14), dp(8), dp(14), dp(8)); setOnClickListener { tap() }
+              }
+
+              override fun onCreate(s: Bundle?) {
+                  super.onCreate(s)
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                  fx = Media3Effect(this, CameraEffect.PREVIEW or CameraEffect.VIDEO_CAPTURE,
+                      ContextCompat.getMainExecutor(this)) { toast("Эффект: ${it.message}") }
+                  fx.setEffects(listOf(level))
+                  view = PreviewView(this)
+                  view.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                  val width = resources.displayMetrics.widthPixels
+                  val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+                  root.addView(view, FrameLayout.LayoutParams(width, width * 4 / 3, Gravity.CENTER))
+
+                  lockButton = word("ГОРИЗОНТ ВЫКЛ") {
+                      lock = !lock
+                      lockButton.text = if (lock) "ГОРИЗОНТ ВКЛ" else "ГОРИЗОНТ ВЫКЛ"
+                      lockButton.setTextColor(if (lock) yellow else Color.WHITE)
+                  }
+                  timer = Chronometer(this).apply { setTextColor(Color.WHITE); background = shape(Color.RED, 6); visibility = View.GONE; setPadding(dp(8), dp(2), dp(8), dp(2)) }
+                  root.addView(lockButton, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply { topMargin = dp(36) })
+                  root.addView(timer, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(72) })
+
+                  val slider = SeekBar(this).apply { max = 1000; visibility = View.GONE }
+                  slider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                      override fun onProgressChanged(b: SeekBar, p: Int, user: Boolean) {
+                          if (user) setZoom(0.5f * 100f.pow(p / 1000f))
+                      }
+                      override fun onStartTrackingTouch(b: SeekBar) { anim?.cancel() }
+                      override fun onStopTrackingTouch(b: SeekBar) { b.visibility = View.GONE }
+                  })
+                  val row = LinearLayout(this).apply { gravity = Gravity.CENTER }
+                  for (z in stops) {
+                      val p = word("") { glide(z) }
+                      p.setPadding(0, 0, 0, 0)
+                      p.setOnLongClickListener {
+                          slider.progress = (1000 * ln(zoom / 0.5f) / ln(100f)).toInt()
+                          slider.visibility = View.VISIBLE
+                          true
+                      }
+                      pills.add(p)
+                      row.addView(p, LinearLayout.LayoutParams(dp(44), dp(44)).apply { setMargins(dp(5), 0, dp(5), 0) })
+                  }
+                  videoTab = word("ВИДЕО") { if (rec == null) { videoMode = true; paint() } }
+                  photoTab = word("ФОТО") { if (rec == null) { videoMode = false; paint() } }
+                  val tabs = LinearLayout(this).apply { gravity = Gravity.CENTER; addView(videoTab); addView(photoTab) }
+                  val shutter = FrameLayout(this).apply {
+                      background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setStroke(dp(4), Color.WHITE) }
+                      setOnClickListener { if (videoMode) record() else photo() }
+                  }
+                  core = View(this)
+                  shutter.addView(core)
+                  val panel = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      setPadding(0, 0, 0, dp(36))
+                      addView(slider, -1, dp(36)); addView(row, -1, -2); addView(tabs, -1, -2)
+                      addView(shutter, dp(76), dp(76))
+                  }
+                  root.addView(panel, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+
+                  val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                      override fun onScale(d: ScaleGestureDetector): Boolean {
+                          anim?.cancel()
+                          setZoom(zoom * d.scaleFactor)
+                          return true
+                      }
+                  })
+                  root.setOnTouchListener { _, e -> pinch.onTouchEvent(e); true }
+                  setContentView(root)
+                  paint()
+                  refresh()
+                  ask.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  val m = getSystemService(SensorManager::class.java)
+                  val g = m.getDefaultSensor(Sensor.TYPE_GRAVITY) ?: m.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+                  m.registerListener(this, g, SensorManager.SENSOR_DELAY_GAME)
+              }
+              override fun onPause() {
+                  getSystemService(SensorManager::class.java).unregisterListener(this)
+                  super.onPause()
+              }
+              override fun onStop() { rec?.stop(); super.onStop() }
+              override fun onDestroy() { fx.close(); super.onDestroy() }
+              override fun onAccuracyChanged(s: Sensor?, a: Int) {}
+              override fun onSensorChanged(e: SensorEvent) {
+                  val x = e.values[0]
+                  val y = e.values[1]
+                  if (hypot(x, y) < 3f) return
+                  val a = Math.toDegrees(atan2(x, y).toDouble()).toFloat()
+                  val d = (a - roll + 540f) % 360f - 180f
+                  roll = (roll + d * 0.3f + 540f) % 360f - 180f
+              }
+
+              private fun start() {
+                  val f = ProcessCameraProvider.getInstance(this)
+                  f.addListener({
+                      val p = f.get()
+                      provider = p
+                      bind()
+                      val min = camera?.cameraInfo?.zoomState?.value?.minZoomRatio ?: 1f
+                      if (min > 0.9f) wide = p.availableCameraInfos
+                          .filter { it.lensFacing == CameraSelector.LENS_FACING_BACK && it.intrinsicZoomRatio in 0.1f..0.9f }
+                          .minByOrNull { it.intrinsicZoomRatio }
+                      setZoom(1f)
+                  }, ContextCompat.getMainExecutor(this))
+              }
+
+              private fun bind() {
+                  val p = provider ?: return
+                  val preview = Preview.Builder().build()
+                  preview.setSurfaceProvider(view.surfaceProvider)
+                  val w = wide
+                  val selector = if (onWide && w != null) CameraSelector.Builder()
+                      .addCameraFilter { list -> list.filter {
+                          it.lensFacing == CameraSelector.LENS_FACING_BACK && it.intrinsicZoomRatio == w.intrinsicZoomRatio
+                      } }.build()
+                  else CameraSelector.DEFAULT_BACK_CAMERA
+                  val group = UseCaseGroup.Builder().addUseCase(preview).addUseCase(shot).addUseCase(video)
+                      .setViewPort(ViewPort.Builder(Rational(3, 4), Surface.ROTATION_0).build())
+                      .addEffect(fx).build()
+                  p.unbindAll()
+                  try { camera = p.bindToLifecycle(this, selector, group) }
+                  catch (e: Exception) { toast("Камера: ${e.message}") }
+              }
+
+              private fun setZoom(z: Float) {
+                  zoom = z.coerceIn(0.5f, 50f)
+                  val need = zoom < if (onWide) 1f else 0.97f
+              if (wide != null && need != onWide) { onWide = need; bind() }
+                  val c = camera ?: return
+                  val st = c.cameraInfo.zoomState.value ?: return
+                  val base = if (onWide) wide!!.intrinsicZoomRatio else 1f
+                  val want = zoom / base
+                  val hw = want.coerceIn(st.minZoomRatio, st.maxZoomRatio)
+                  c.cameraControl.setZoomRatio(hw)
+                  digital = max(1f, want / hw)
+                  real = hw * base * digital
+                  refresh()
+              }
+
+              private fun glide(target: Float) {
+                  anim?.cancel()
+                  anim = ValueAnimator.ofFloat(ln(zoom), ln(target)).apply {
+                      duration = 350
+                      addUpdateListener { setZoom(exp(it.animatedValue as Float)) }
+                      start()
+                  }
+              }
+
+              private fun refresh() {
+                  val sel = stops.indexOfLast { zoom >= it - 0.01f }.coerceAtLeast(0)
+                  pills.forEachIndexed { i, p ->
+                      val on = i == sel
+                      p.text = if (on) "%.1f×".format(real) else if (i == 0) "0.5" else stops[i].toInt().toString()
+                      p.setTextColor(if (on) yellow else Color.WHITE)
+                      p.background = shape(if (on) 0xCC000000.toInt() else 0x66000000, 22)
+                  }
+              }
+
+              private fun paint() {
+                  val on = rec != null
+                  val size = dp(if (on) 32 else 62)
+                  core.layoutParams = FrameLayout.LayoutParams(size, size, Gravity.CENTER)
+                  core.background = shape(if (videoMode) Color.RED else Color.WHITE, if (on) 6 else 31)
+                  videoTab.setTextColor(if (videoMode) yellow else Color.WHITE)
+                  photoTab.setTextColor(if (videoMode) Color.WHITE else yellow)
+              }
+
+              private fun rotation() = if (lock) Surface.ROTATION_0 else when {
+                  abs(roll) > 135 -> Surface.ROTATION_180
+                  roll > 45 -> Surface.ROTATION_90
+                  roll < -45 -> Surface.ROTATION_270
+                  else -> Surface.ROTATION_0
+              }
+
+              private fun entry(name: String, type: String) = ContentValues().apply {
+                  put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                  put(MediaStore.MediaColumns.MIME_TYPE, type)
+                  put(MediaStore.MediaColumns.RELATIVE_PATH, "DCIM/Camera")
+              }
+
+              private fun record() {
+                  rec?.let { it.stop(); return }
+                  video.targetRotation = rotation()
+                  val out = MediaStoreOutputOptions.Builder(contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+                      .setContentValues(entry("vid_${System.currentTimeMillis()}.mp4", "video/mp4")).build()
+                  var pending = video.output.prepareRecording(this, out).asPersistentRecording()
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+                      pending = pending.withAudioEnabled()
+                  rec = pending.start(ContextCompat.getMainExecutor(this)) { e ->
+                      if (e is VideoRecordEvent.Finalize) {
+                          rec = null
+                          timer.stop()
+                          timer.visibility = View.GONE
+                          paint()
+                          toast(if (e.hasError()) "Ошибка видео ${e.error}" else "Видео сохранено")
+                      }
+                  }
+                  timer.base = SystemClock.elapsedRealtime()
+                  timer.visibility = View.VISIBLE
+                  timer.start()
+                  paint()
+              }
+
+              private fun photo() {
+                  shot.targetRotation = rotation()
+                  shot.takePicture(ContextCompat.getMainExecutor(this), object : ImageCapture.OnImageCapturedCallback() {
+                      override fun onCaptureSuccess(img: ImageProxy) {
+                          val src = img.toBitmap()
+                          val r = img.cropRect
+                          val deg = img.imageInfo.rotationDegrees
+                          img.close()
+                          val cw = if (deg % 180 != 0) r.height() else r.width()
+                          val ch = if (deg % 180 != 0) r.width() else r.height()
+                          val s = scale(max(cw, ch).toFloat() / min(cw, ch))
+                          val out = Bitmap.createBitmap((cw / s).toInt(), (ch / s).toInt(), Bitmap.Config.ARGB_8888)
+                          Canvas(out).apply {
+                              translate(out.width / 2f, out.height / 2f)
+                              if (lock) rotate(-roll)
+                              rotate(deg.toFloat())
+                              drawBitmap(src, -r.exactCenterX(), -r.exactCenterY(), Paint(Paint.FILTER_BITMAP_FLAG))
+                          }
+                          val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                              entry("img_${System.currentTimeMillis()}.jpg", "image/jpeg"))
+                          if (uri == null) { toast("Не удалось сохранить"); return }
+                          contentResolver.openOutputStream(uri)?.use { out.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+                          toast("Фото сохранено")
+                      }
+                      override fun onError(e: ImageCaptureException) { toast("Ошибка: ${e.message}") }
+                  })
+              }
+          }
+          EOF
+      - name: build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: camera-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
